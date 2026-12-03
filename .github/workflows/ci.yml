@@ -47,10 +47,19 @@ jobs:
       - name: build container image
         run: |
           image="pocket-native-android:$(sha256sum scripts/android/Containerfile | cut -c1-12)"
-          docker build -f scripts/android/Containerfile -t "$image" scripts/android
+          docker build -q -f scripts/android/Containerfile -t "$image" scripts/android
+          echo "built $image"
       - name: build LLVM toolchain (Android)
         run: |
-          JOBS=2 bash kit/build-llvm.sh "$PWD/build/llvm" android
+          set -o pipefail
+          rm -f build/llvm-build.log
+          if ! JOBS=2 bash kit/build-llvm.sh "$PWD/build/llvm" android >build/llvm-build.log 2>&1; then
+            echo "=== LLVM build FAILED; last 120 lines ==="
+            tail -n 120 build/llvm-build.log
+            exit 1
+          fi
+          echo "=== LLVM build OK ==="
+          tail -n 5 build/llvm-build.log
       - name: build signed APK
         env:
           LLVM_ZIP: ${{ github.workspace }}/build/llvm/llvm-18.1.8-android.zip
