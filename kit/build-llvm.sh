@@ -68,8 +68,10 @@ pack() {
     done
     for part in llvm clang lld; do cp "$src/$part/LICENSE.TXT" "$dir/LICENSE-$part.txt"; done
     # a zip for the app, which unzips it as Java can
+    # normalize timestamps for reproducible builds
+    find "$dir" -exec touch -t 202401010000.00 {} +
     rm -f "$out/llvm-$version-$1.zip"
-    (cd "$dir" && zip -qr -9 "$out/llvm-$version-$1.zip" .)
+    (cd "$dir" && zip -qr -9 -X "$out/llvm-$version-$1.zip" .)
     ls -l "$dir/bin/$3" "$out/llvm-$version-$1.zip"
     sha256sum "$out/llvm-$version-$1.zip"
 }
