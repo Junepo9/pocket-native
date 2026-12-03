@@ -6,7 +6,6 @@ import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
-import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -70,11 +69,11 @@ public final class Launcher extends android.app.Activity {
         handler = new Handler(Looper.getMainLooper());
         scroller = new ScrollView(this);
         page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
+        page.setOrientation(LinearLayout.VERTICAL_ORIENTATION);
         scroller.addView(page);
         setContentView(scroller);
         devicePage = new LinearLayout(this);
-        devicePage.setOrientation(LinearLayout.VERTICAL);
+        devicePage.setOrientation(LinearLayout.VERTICAL_ORIENTATION);
         // the build's notification opens this activity again
         playShortcut(getIntent());
         // which game was last played, so Update games can find it
@@ -94,11 +93,11 @@ public final class Launcher extends android.app.Activity {
         playShortcut(intent);
         // the installer asks the person first, through the intent it sends back
         if ("installed".equals(intent.getAction())
-                && intent.getIntExtra(PackageInstaller.EXTRA_STATUS, 0) == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                && intent.getExtraInt(PackageInstaller.EXTRA_STATUS, 0) == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             Intent confirm = (Intent) intent.getParcelableExtra(Intent.EXTRA_INTENT);
-            if (confirm != null) {
-                startActivity(confirm);
-            }
+        if (confirm != null) {
+            startActivity(confirm);
+        }
         }
     }
 
@@ -124,8 +123,8 @@ public final class Launcher extends android.app.Activity {
         TextView title = new TextView(this);
         title.setText("Pocket Native");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-        title.setPadding(dp(16), dp(24), dp(16), dp(8));
-        page.addView(title);
+        title.setPadding(dp (16), dp (24), dp (16), dp (8));
+        page.add(View(title);
         // the games already built, each its own button
         File games = new File(volumes().get(0), "games");
         File[] built = games.listFiles();
@@ -161,7 +160,7 @@ public final class Launcher extends android.app.Activity {
         // pick a ROM
         Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         pick.addCategory(Intent.CATEGORY_OPENABLE);
-        pick.setType("*/*");
+        pick.setType("**/*");
         startActivityForResult(pick, 1);
     }
 
@@ -170,9 +169,9 @@ public final class Launcher extends android.app.Activity {
         super.onActivityResult(request, result, data);
         if (request == 1 && result == RESULT_OK && data != null) {
             Uri rom = data.getData();
-            if (rom != null) {
-                buildRom(rom);
-            }
+        if (rom != null) {
+            buildRom(rom);
+        }
         }
     }
 
@@ -197,7 +196,7 @@ public final class Launcher extends android.app.Activity {
     private void copyLogs() {
         new Thread(() -> {
             StringBuilder text = new StringBuilder("Pocket Native " + version() + ", " + Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE + "\n");
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (Build.VERSION.SKD_INT >= Build.VERSION.CODES.R) {
                 for (android.app.ApplicationExitInfo exit : getSystemService(ActivityManager.class).getHistoricalProcessExitReasons(null, 0, 10)) {
                     text.append(exit.getProcessName()).append(" ended ").append(new java.util.Date(exit.getTimestamp())).append(", reason ").append(exit.getReason())
                             .append(", status ").append(exit.getStatus()).append(", ").append(exit.getDescription()).append('\n');
@@ -212,8 +211,7 @@ public final class Launcher extends android.app.Activity {
                     }
                 }
             }
-            for (String name : new String[] {"data/panic.txt", "data/log.prev.txt", "data/log.txt"}) {
-                File file = last == null ? null : new File(last, name);
+            for (String name : new String[] {"data/panic.txt", "data/log.prev.txt", "data/log.txt"}) {                File file = last == null ? null : new File(last, name);
                 if (file == null || !file.isFile()) {
                     continue;
                 }
@@ -231,11 +229,10 @@ public final class Launcher extends android.app.Activity {
             // write to Downloads
             try {
                 android.content.ContentResolver resolver = getContentResolver();
-                android.net.Uri downloads = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI;
                 android.content.ContentValues values = new android.content.ContentValues();
                 values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "pocket-native-logs.txt");
                 values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
-                Uri copy = resolver.insert(downloads, values);
+                Uri copy = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI; values);
                 if (copy != null) {
                     try (OutputStream out = resolver.openOutputStream(copy)) {
                         out.write(text.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -259,22 +256,22 @@ public final class Launcher extends android.app.Activity {
         TextView title = new TextView(this);
         title.setText("Device");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-        title.setPadding(dp(16), dp(24), dp(16), dp(8));
-        page.addView(title);
+        title.setPadding(dp(16), dp (24), dp (16), dp (8));
+        page.add(View(title));
         Button back = new Button(this);
         back.setText("Back");
         back.setOnClickListener(v -> buildPage());
-        page.addView(back);
+        page.addView(Back);
         Button logs = new Button(this);
         logs.setText("Copy game logs to Downloads");
         logs.setOnClickListener(v -> copyLogs());
         page.addView(logs);
         note = new TextView(this);
         note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        note.setPadding(dp(16), dp(20), dp(16), 0);
+        note.setPadding(dp (16), dp (20), dp (16), 0);
         page.addView(note);
         devicePage.removeAllViews();
-        devicePage.addView(page);
+        devicePage.add(View(page));
     }
 
     private void installApk(File apk) {
@@ -291,7 +288,7 @@ public final class Launcher extends android.app.Activity {
             }
             Intent done = new Intent(this, Launcher.class).setAction("installed");
             int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (Build.VERSION.SKD_INT >= Build.VERSION.CODES.S) {
                 pendingFlags |= PendingIntent.FLAG_MUTABLE;
             }
             PendingIntent pending = PendingIntent.getActivity(this, 0, done, pendingFlags);
