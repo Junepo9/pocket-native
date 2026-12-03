@@ -54,7 +54,7 @@ jobs:
           set -o pipefail
           mkdir -p build
           rm -f build/llvm-build.log
-          if ! JOBS=2 bash kit/build-llvm.sh "$PWD/build/llvm" android >build/llvm-build.log 2>&1; then
+          if ! JOBS=2 CC=gcc-13 CXX=g++-13 bash kit/build-llvm.sh "$PWD/build/llvm" android >build/llvm-build.log 2>&1; then
             echo "=== LLVM build FAILED; last 120 lines ==="
             tail -n 120 build/llvm-build.log
             exit 1
