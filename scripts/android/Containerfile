@@ -4,9 +4,10 @@
 # for a Linux handheld never downloads the NDK.
 FROM docker.io/library/ubuntu:22.04
 ARG NDK_VERSION=r27c
-# Android 11, the oldest whose libc has memfd_create, which fastmem needs;
+# Android 10 (API 29): memfd_create is reached through the syscall, since
+# libc has no wrapper at this API level, which fastmem needs;
 # GammaOS Next on the RG DS is Android 14
-ARG ANDROID_API=30
+ARG ANDROID_API=29
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         gcc g++ libc6-dev make pkg-config ca-certificates curl unzip zip python3 python3-pip openjdk-17-jdk-headless \
     && rm -rf /var/lib/apt/lists/* \
@@ -18,7 +19,7 @@ RUN curl -sSfL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSI
 # the SDK's build tools and the platform an APK is linked against, for
 # packaging the app without Gradle
 ARG CMDLINE_TOOLS=11076708
-ARG SDK_PLATFORM=34
+ARG SDK_PLATFORM=29
 ARG BUILD_TOOLS=34.0.0
 RUN curl -sSfL "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS}_latest.zip" -o /tmp/tools.zip \
     && mkdir -p /opt/sdk/cmdline-tools \
