@@ -1,1 +1,2 @@
-PLACEHOLDER
+#!/bin/bash
+echo hello
