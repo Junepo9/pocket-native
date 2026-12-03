@@ -31,3 +31,35 @@ jobs:
           export CC_aarch64_linux_android="$bin/aarch64-linux-android29-clang"
           export AR_aarch64_linux_android="$bin/llvm-ar"
           cargo build --release --locked --target aarch64-linux-android -p pocket-native-android
+
+  # packages a signed Android APK (test key) using the container build, so it
+  # can be downloaded straight from the Actions run and installed on a device
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - name: install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ python3 zip unzip curl patch
+      - name: build container image
+        run: |
+          image="pocket-native-android:$(sha256sum scripts/android/Containerfile | cut -c1-12)"
+          docker build -f scripts/android/Containerfile -t "$image" scripts/android
+      - name: build LLVM toolchain (Android)
+        run: |
+          JOBS=2 bash kit/build-llvm.sh "$PWD/build/llvm" android
+      - name: build signed APK
+        env:
+          LLVM_ZIP: ${{ github.workspace }}/build/llvm/llvm-18.1.8-android.zip
+          KEYSTORE_PASS: android
+        run: |
+          bash scripts/android/build.sh --test --out "$PWD/build"
+      - name: upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocket-native-apk
+          path: build/pocket-native-test.apk
+          if-no-files-found: error
