@@ -8,52 +8,6 @@ on:
   workflow_dispatch:
 
 jobs:
-  restore-launcher:
-    if: github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-      - name: Restore upstream Launcher with API29 guards (one-shot)
-        run: |
-          set -euo pipefail
-          f="scripts/android/java/io/github/pocketnative/Launcher.java"
-          size=$(stat -c%s "$f")
-          echo "current Launcher bytes: $size"
-          if [ "$size" -gt 50000 ]; then echo "already restored, skipping"; exit 0; fi
-          curl -fsSL -o "$f" "https://raw.githubusercontent.com/whovian64/pocket-native/master/$f"
-          python3 - "$f" <<'PY'
-          import sys
-          p = sys.argv[1]
-          s = open(p, encoding="utf-8").read()
-          assert "whovian64/pocket-native/releases" in s
-          s = s.replace("https://api.github.com/repos/whovian64/pocket-native/releases/latest", "https://api.github.com/repos/Junepo9/pocket-native/releases/latest", 1)
-          old_loop = "for (android.app.ApplicationExitInfo exit : getSystemService(ActivityManager.class).getHistoricalProcessExitReasons(null, 0, 10)) {"
-          assert old_loop in s
-          s = s.replace(old_loop, "if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) { " + old_loop, 1)
-          close_marker = ".append(exit.getDescription()).append('\\n');"
-          assert close_marker in s
-          s = s.replace(close_marker, close_marker + " }", 1)
-          old_pending = "PendingIntent.getActivity(this, 0, done, PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)"
-          new_pending = "PendingIntent.getActivity(this, 0, done, (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? (PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT) : PendingIntent.FLAG_UPDATE_CURRENT))"
-          assert old_pending in s
-          s = s.replace(old_pending, new_pending, 1)
-          assert "touch_controls" in s and "Junepo9/pocket-native/releases" in s
-          assert "VERSION_CODES.R" in s and "VERSION_CODES.S" in s
-          assert "(Launcher restore in progress)" not in s
-          open(p, "w", encoding="utf-8").write(s)
-          print("edits ok, bytes:", len(s.encode()))
-          PY
-          wc -c "$f"
-          grep -n "Junepo9/pocket-native/releases\|VERSION_CODES" "$f" || true
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$f"
-          git diff --cached --quiet && { echo "no changes"; exit 0; }
-          git commit -m "fix: restore full upstream Launcher with API29 guards (Junepo9 releases, copyLogs R guard, FLAG_MUTABLE S guard)"
-          git push origin HEAD:master
-
   test:
     runs-on: ubuntu-latest
     steps:
