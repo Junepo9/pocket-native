@@ -48,6 +48,7 @@ const CORES: &[(u32, u32, Tier, bool)] = &[
     (0x41, 0xd47, Tier::Fine, true),
     (0x41, 0xd48, Tier::Fine, true),
     (0x41, 0xd4d, Tier::Fine, true),
+    (0x41, 0xd4e, Tier::Fine, true),
     (0x41, 0xd81, Tier::Fine, true),
     (0x41, 0xd82, Tier::Fine, true),
     (0x41, 0xd87, Tier::Fine, true),
@@ -157,10 +158,12 @@ mod tests {
         let s25 = judge(&cpus(&[(0x51, 0x001); 8]), &memory(110));
         assert_eq!((s25.tier, s25.jobs), (Tier::Fine, 7));
         // Snapdragon 855 (1+3 A76-class, 4 A55), 8 GB: warned for the processor
-        let sd855 = judge(&cpus(&[(0x51, 0x804), (0x51, 0x804), (0x51, 0x804), (0x51, 0x805), (0x51, 0x805)]), &memory(75));
-        assert_eq!((sd855.tier, sd855.jobs), (Tier::Warned, 5));
+        // jobs = 1 big (x804=Warned,true) + 4/2 little = 3, capped by mem (75*GIB/10*2/(3*GIB)=5) -> 3
+        let sd855 = judge(&cpus(&[(0x51, 0x804), (0x51, 0x804), (0x51, 0x804), (0x51, 0x804), (0x51, 0x805)]), &memory(75));
+        assert_eq!((sd855.tier, sd855.jobs), (Tier::Warned, 3));
         // Dimensity 930 or 7020 (2 A78, 6 A55), 8 GB: fine, 4 at once where
         // its two fast cores alone gave 2
+        // jobs = 2 big + 6/2 little = 5, capped by mem (74*GIB/10*2/(3*GIB)=4) -> 4
         let d930 = judge(&cpus(&[(0x41, 0xd41), (0x41, 0xd41), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05)]), &memory(74));
         assert_eq!((d930.tier, d930.jobs), (Tier::Fine, 4));
         // Snapdragon 835 or a budget chip of A53s: warned instead of blocked (Arm can still try)
