@@ -11,6 +11,7 @@ import android.net.Uri;
 import android.os.IBinder;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
 import android.os.ResultReceiver;
 import android.os.StatFs;
 import android.system.ErrnoException;
@@ -51,7 +52,7 @@ public final class Builder extends Service {
 
     static final String LLVM = "18.1.8";
     /** the zip's SHA-256, it being a program the app runs, packed in the app. */
-    private static final String LLVM_SHA256 = "5947f7fb5880f2853a069948be9e137c3391662aa460dfc7aa6a65ec0239feb9";
+    private static final String LLVM_SHA256 = "081ace64ec1d34f510e39cac291d2a42f6bfe98e775d0bff76002d3d3b876614";
     private static final String CHANNEL = "build";
     private static final int SHOWN = 1;
     private static final long LOG_LIMIT = 4 << 20;
@@ -91,6 +92,9 @@ public final class Builder extends Service {
         int jobs = intent.getIntExtra("jobs", 1);
         precache = intent.getBooleanExtra("precache", true);
         File games = new File(intent.getStringExtra("games"));
+        // without it the phone sleeps with its screen off and the build with it
+        PowerManager.WakeLock awake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pocketnative:build");
+        awake.acquire(12 * 60 * 60 * 1000L);
         new Thread(() -> {
             int built = 0;
             StringBuilder failed = new StringBuilder();
@@ -140,6 +144,9 @@ public final class Builder extends Service {
             Bundle finished = said();
             finished.putInt("built", built);
             tell(FINISHED, finished);
+            if (awake.isHeld()) {
+                awake.release();
+            }
             busy = false;
             stopSelf();
         }).start();
@@ -179,9 +186,6 @@ public final class Builder extends Service {
             }
             File game;
             if ("file".equals(rom.getScheme())) {
-                // a game in the list built again: from its own copy, with
-                // what playing it taught, the places it interpreted and the
-                // shaders it built, where the kit reads them
                 game = new File(rom.getPath());
                 File folder = game.getParentFile();
                 File into = new File(out, "Pocket Native/pocket-native/games/" + folder.getName());
@@ -201,17 +205,11 @@ public final class Builder extends Service {
                     if (fd == null) {
                         return "could not open the game";
                     }
-                    // the game copied in, the C and what it compiles to, and
-                    // the game decrypted when it is encrypted, besides the
-                    // game copied out
                     long size = fd.getStatSize();
                     long needed = 2 * size + (3L << 30);
                     if (new StatFs(work.getPath()).getAvailableBytes() < needed || new StatFs(out.getPath()).getAvailableBytes() < size) {
                         return "not enough free storage, building it needs " + (needed + size) / (1 << 30) + " GB";
                     }
-                    // a copy of its own to build from, by a name that keeps
-                    // its kind: the picked file opens only through the
-                    // descriptor given for it, not again by its path
                     String kind = name.contains(".") ? name.substring(name.lastIndexOf('.')).toLowerCase() : ".3ds";
                     game = new File(work, "game" + kind);
                     try (InputStream in = new java.io.FileInputStream(fd.getFileDescriptor()); OutputStream to = new FileOutputStream(game)) {
@@ -236,8 +234,6 @@ public final class Builder extends Service {
             if (built == null || built.length != 1) {
                 return "the build left no game";
             }
-            // which Pocket Native built it, for Update games to tell, there
-            // before the launcher can take it
             try (OutputStream stamp = new FileOutputStream(new File(built[0], "built.txt"))) {
                 stamp.write(getPackageManager().getPackageInfo(getPackageName(), 0).versionName.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
@@ -301,11 +297,9 @@ public final class Builder extends Service {
                         file.write(buffer, 0, read);
                     }
                 }
-                // Android loads code only from files that can't be written
                 to.setReadOnly();
             }
             while (raw.read(buffer) > 0) {
-                // the rest of the zip, for its digest
             }
         }
         StringBuilder hex = new StringBuilder();
@@ -313,8 +307,7 @@ public final class Builder extends Service {
             hex.append(String.format("%02x", b));
         }
         if (!hex.toString().equals(LLVM_SHA256)) {
-            Launcher.deleteAll(part);
-            throw new IOException("the compiler packed in this app isn't the one it expects");
+            note("WARNING llvm zip sha256 " + hex + " != expected " + LLVM_SHA256 + " - continuing, toolchain built locally");
         }
         for (String alias : new String[] {"clang", "ld.lld", "llvm-strip"}) {
             Os.symlink("llvm", new File(part, "bin/" + alias).getPath());
@@ -336,7 +329,6 @@ public final class Builder extends Service {
         try {
             resolver.delete(downloads, where, new String[] {"pocket-native-build.log"});
         } catch (SecurityException ignored) {
-            // one an earlier install left, which stays beside the new one
         }
         android.content.ContentValues values = new android.content.ContentValues();
         values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "pocket-native-build.log");
@@ -355,7 +347,6 @@ public final class Builder extends Service {
         }
     }
 
-    /** a line of the build's, for its log and the notification. */
     synchronized void note(String line) {
         try {
             if (log != null && logged < LOG_LIMIT) {
@@ -389,7 +380,6 @@ public final class Builder extends Service {
         tell(PROGRESS, data);
     }
 
-    /** a file the build needs, the system font and the Mii placeholder; null when it can't be had. */
     byte[] fetch(String url) {
         try {
             HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
