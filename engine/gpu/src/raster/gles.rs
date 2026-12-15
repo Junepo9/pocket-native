@@ -23,7 +23,7 @@ use crate::proctex;
 
 use crate::registers::*;
 use crate::shader::glsl::{self, SEMANTICS};
-use crate::shader::{ShaderUnit, DESCRIPTOR_SIZE, INPUT_REGISTERS, PROGRAM_SIZE};
+use crate::shader::{ShaderUnit, DESCRIPTOR_SIZE, FLOAT_UNIFORMS, INPUT_REGISTERS, PROGRAM_SIZE};
 use crate::{GpuMemory, Picture, ScreenRef};
 
 mod between;
@@ -782,6 +782,36 @@ impl<T> Pool<T> {
     }
 }
 
+/// word buffers both threads read, handed back as Pool's are by whichever
+/// lets go of one last.
+struct Shared(std::sync::Mutex<Vec<Arc<[u32]>>>);
+
+impl Shared {
+    fn copy(&self, words: &[u32]) -> Arc<[u32]> {
+        let kept = {
+            let mut pool = self.0.lock().unwrap();
+            pool.iter().rposition(|kept| kept.len() == words.len()).map(|at| pool.swap_remove(at))
+        };
+        match kept {
+            Some(mut kept) => {
+                Arc::get_mut(&mut kept).expect("held by the pool alone").copy_from_slice(words);
+                kept
+            }
+            None => Arc::from(words),
+        }
+    }
+
+    fn give(&self, mut words: Arc<[u32]>) {
+        if Arc::get_mut(&mut words).is_some() {
+            let mut pool = self.0.lock().unwrap();
+            if pool.len() < 64 {
+                pool.push(words);
+            }
+        }
+    }
+}
+
+static SHARED: Shared = Shared(std::sync::Mutex::new(Vec::new()));
 static WORDS: Pool<u32> = Pool::new();
 static BYTES: Pool<u8> = Pool::new();
 static ARRAYS: Pool<Arc<[u8]>> = Pool::new();
@@ -789,7 +819,7 @@ static SLOTS: Pool<(usize, Attribute)> = Pool::new();
 
 enum Submit {
     Triangles { viewport: [i32; 4], vertices: Vec<u8>, count: i32 },
-    Shaded { viewport: [i32; 4], cull: u32, uniforms: Vec<u32>, uniforms_hash: u64, attributes: Attributes, indices: Vec<u8>, count: i32, range: (u32, u32), resident_indices: Option<Arc<[u8]>> },
+    Shaded { viewport: [i32; 4], cull: u32, uniforms: Arc<[u32]>, uniforms_hash: u64, attributes: Attributes, indices: Vec<u8>, count: i32, range: (u32, u32), resident_indices: Option<Arc<[u8]>> },
 }
 
 struct DrawJob {
@@ -806,7 +836,7 @@ struct DrawJob {
     stencil: Option<(u32, u32, bool)>,
     /// the units' textures, then ETC1A4's alphas.
     bound: [(glow::Texture, Option<glow::Sampler>); 6],
-    uniforms: Vec<u32>,
+    uniforms: Arc<[u32]>,
     uniforms_hash: u64,
     vertex_array: glow::VertexArray,
     shaded_array: glow::VertexArray,
@@ -976,7 +1006,7 @@ impl DrawJob {
                     gl.bind_buffer_range(glow::UNIFORM_BUFFER, 3, Some(local.uniforms.buffer), offset as i32, self.uniforms.len() as i32 * 4);
                     local.cache.uniforms = Some(self.uniforms_hash);
                 }
-                WORDS.give(self.uniforms);
+                SHARED.give(self.uniforms);
                 if let Some(at) = local.tables_at.filter(|&at| local.cache.tables_bound != Some(at)) {
                     gl.bind_buffer_range(glow::SHADER_STORAGE_BUFFER, 4, Some(local.tables.buffer), at as i32, TABLES_SIZE as i32);
                     local.cache.tables_bound = Some(at);
@@ -1023,7 +1053,7 @@ impl DrawJob {
                             gl.bind_buffer_range(glow::UNIFORM_BUFFER, 6, Some(local.shading.buffer), offset as i32, uniforms.len() as i32 * 4);
                             local.cache.shading = Some(uniforms_hash);
                         }
-                        WORDS.give(uniforms);
+                        SHARED.give(uniforms);
                         let cache = &mut local.cache;
                         if cache.vertex_array != Some(self.shaded_array) {
                             gl.bind_vertex_array(Some(self.shaded_array));
@@ -1481,8 +1511,8 @@ static DRAWN: Pool<Held> = Pool::new();
 /// R36S's driver some 55 us however small.
 fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
     let (
-        Submit::Shaded { viewport, cull, uniforms_hash, uniforms, attributes: Attributes::Resident { arrays, slots, streamed: 0 }, count, .. },
-        Submit::Shaded { viewport: other_viewport, cull: other_cull, uniforms_hash: other_hash, uniforms: other_uniforms, attributes: Attributes::Resident { arrays: other_arrays, slots: other_slots, streamed: 0 }, count: other_count, .. },
+        Submit::Shaded { viewport, cull, uniforms_hash, attributes: Attributes::Resident { arrays, slots, streamed: 0 }, count, .. },
+        Submit::Shaded { viewport: other_viewport, cull: other_cull, uniforms_hash: other_hash, attributes: Attributes::Resident { arrays: other_arrays, slots: other_slots, streamed: 0 }, count: other_count, .. },
     ) = (&a.geometry, &b.geometry)
     else {
         return false;
@@ -1496,25 +1526,24 @@ fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
             == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
         && (a.bound, a.vertex_array, a.shaded_array, a.targets, a.sources) == (b.bound, b.vertex_array, b.shaded_array, b.targets, b.sources)
         && (viewport, cull) == (other_viewport, other_cull)
+        // the uniforms by their hashes alone, as the GL thread takes them
         && a.uniforms_hash == b.uniforms_hash
         && uniforms_hash == other_hash
         && arrays.len() == other_arrays.len()
         && slots == other_slots
-        && a.uniforms == b.uniforms
-        && uniforms == other_uniforms
 }
 
-/// runs of draws alike made one on a Mali, whose driver takes the longest
-/// over each draw (Mario Kart 7 on the R36S +23-36% in a race); on the S25
-/// it gained nothing, a draw costing Adreno little. ZAKURO_MERGE_DRAWS=1
-/// or 0 to choose.
+/// runs of draws alike made one on Arm's Mali driver, which takes the
+/// longest over each draw (Mario Kart 7 on the R36S +23-36% in a race); on
+/// the S25 it gained nothing, a draw costing Adreno little, and Panfrost's
+/// is untried. ZAKURO_MERGE_DRAWS=1 or 0 to choose.
 fn merging() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = match std::env::var("ZAKURO_MERGE_DRAWS").as_deref() {
             Ok("0") => false,
             Ok(_) => true,
-            Err(_) => programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Mali")),
+            Err(_) => programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Mali") && !renderer.contains("Mesa") && !renderer.contains("Panfrost")),
         };
         if on {
             log::info!("switch: draws alike merged into one, ZAKURO_MERGE_DRAWS");
@@ -1560,6 +1589,10 @@ fn merge_alike(held: &mut Vec<Held>) {
             at += 1;
             continue;
         };
+        if !matches!(held.get(at + 1), Some(Held::Draw(next, _)) if mergeable(first, next)) {
+            at += 1;
+            continue;
+        }
         let (gl, strides) = match &first.geometry {
             Submit::Shaded { attributes: Attributes::Resident { arrays, slots, .. }, .. } => (*gl, array_strides(slots, arrays.len())),
             _ => (*gl, None),
@@ -1618,7 +1651,8 @@ fn merge(mut jobs: Vec<DrawJob>, strides: &[usize]) -> DrawJob {
         }
         let mut bytes = BYTES.take(size.max(16));
         bytes.resize(size.max(16), 0);
-        let mut indices: Vec<u32> = Vec::with_capacity(meshes.iter().map(|mesh| mesh.2 as usize).sum());
+        let wide = vertices > 0x1_0000;
+        let mut packed = BYTES.take(meshes.iter().map(|mesh| mesh.2 as usize).sum::<usize>() * if wide { 4 } else { 2 });
         let mut base = 0;
         for &(arrays, mesh_indices, count, used) in &meshes {
             let used = used as usize;
@@ -1628,30 +1662,29 @@ fn merge(mut jobs: Vec<DrawJob>, strides: &[usize]) -> DrawJob {
                 let at = starts[index] + base * stride;
                 bytes[at..at + length].copy_from_slice(&array[..length]);
             }
+            let mut put = |index: u32| match wide {
+                false => packed.extend_from_slice(&(index as u16).to_le_bytes()),
+                true => packed.extend_from_slice(&index.to_le_bytes()),
+            };
             if mesh_indices.len() == count as usize * 2 {
-                indices.extend(mesh_indices.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair) as u32 + base as u32));
+                mesh_indices.as_chunks::<2>().0.iter().for_each(|pair| put(u16::from_le_bytes(*pair) as u32 + base as u32));
             } else {
-                indices.extend(mesh_indices.as_chunks::<4>().0.iter().map(|quad| u32::from_le_bytes(*quad) + base as u32));
+                mesh_indices.as_chunks::<4>().0.iter().for_each(|quad| put(u32::from_le_bytes(*quad) + base as u32));
             }
             base += used;
         }
-        let mut packed = BYTES.take(indices.len() * 4);
-        if vertices <= 0x1_0000 {
-            indices.iter().for_each(|&index| packed.extend_from_slice(&(index as u16).to_le_bytes()));
-        } else {
-            indices.iter().for_each(|&index| packed.extend_from_slice(&index.to_le_bytes()));
-        }
-        (bytes, starts, packed, indices.len() as i32, vertices)
+        let count = packed.len() / if wide { 4 } else { 2 };
+        (bytes, starts, packed, count as i32, vertices)
     };
     let mut merged = jobs.swap_remove(0);
     for job in jobs {
         if let Submit::Shaded { uniforms, attributes: Attributes::Resident { arrays, slots, .. }, indices, .. } = job.geometry {
-            WORDS.give(uniforms);
+            SHARED.give(uniforms);
             ARRAYS.give(arrays);
             SLOTS.give(slots);
             BYTES.give(indices);
         }
-        WORDS.give(job.uniforms);
+        SHARED.give(job.uniforms);
     }
     if let Submit::Shaded { attributes, indices, count: merged_count, range, resident_indices, .. } = &mut merged.geometry {
         if let Attributes::Resident { arrays, slots, .. } = std::mem::replace(attributes, Attributes::Packed { bytes: Vec::new(), stride: 0 }) {
@@ -1877,7 +1910,9 @@ pub struct Gles {
     transfer: Option<glow::Program>,
     reinterpreter: Option<glow::Program>,
     /// the last draw's colour words and program and what they came from.
-    fragment: Option<((u64, u32, [bool; 3], bool, bool, u64), Vec<u32>, glow::Program)>,
+    fragment: Option<((u64, u32, [bool; 3], bool, bool, u64), Arc<[u32]>, glow::Program, u64)>,
+    /// the last draw's vertex uniform words and their hash.
+    vertex_words: Option<(Arc<[u32]>, u64)>,
     upright: Option<glow::Program>,
     packers: Option<(glow::Program, glow::Program, glow::VertexArray)>,
     copiers: Option<([glow::Program; 3], glow::VertexArray)>,
@@ -2028,6 +2063,7 @@ impl Gles {
                 transfer: None,
                 reinterpreter: None,
                 fragment: None,
+                vertex_words: None,
                 upright: None,
                 packers: None,
                 copiers: None,
@@ -4792,11 +4828,9 @@ impl Gles {
         let check = *CHECK.get_or_init(|| crate::switch("ZAKURO_CHECK_REUSE", "reused colour words checked"));
         let key = (draw.fragment_state, enabled | split << 4, sources.map(|source| source.is_some()), shaded, writes_depth, vertex);
         let same = self.fragment.as_ref().is_some_and(|(last, ..)| *last == key);
-        let (words, program) = if same && !check {
-            let (_, last, program) = self.fragment.as_ref().expect("the last draw's");
-            let mut words = WORDS.take(UNIFORM_WORDS);
-            words.extend_from_slice(last);
-            (words, *program)
+        let (words, program, hash) = if same && !check {
+            let (_, last, program, hash) = self.fragment.as_ref().expect("the last draw's");
+            (last.clone(), *program, *hash)
         } else {
             let mut words = WORDS.take(UNIFORM_WORDS);
             for base in STAGE_REGISTERS {
@@ -4861,23 +4895,21 @@ impl Gles {
                 }
             };
             if same {
-                let (_, last, last_program) = self.fragment.as_ref().expect("the last draw's");
-                if *last != words || *last_program != program {
+                let (_, last, last_program, _) = self.fragment.as_ref().expect("the last draw's");
+                if last[..] != words[..] || *last_program != program {
                     let changed: Vec<usize> = (0..words.len()).filter(|&i| last.get(i) != words.get(i)).collect();
                     log::warn!("reused colour words differ at {changed:?}, program the same {}", *last_program == program);
                 }
             }
+            let hash = words_hash(&words);
+            let shared = SHARED.copy(&words);
+            WORDS.give(words);
             if exact {
-                match &mut self.fragment {
-                    Some((last_key, last, last_program)) => {
-                        (*last_key, *last_program) = (key, program);
-                        last.clear();
-                        last.extend_from_slice(&words);
-                    }
-                    None => self.fragment = Some((key, words.to_vec(), program)),
+                if let Some((_, old, ..)) = self.fragment.replace((key, shared.clone(), program, hash)) {
+                    SHARED.give(old);
                 }
             }
-            (words, program)
+            (shared, program, hash)
         };
         if self.stamped != Some((program, self.flushes)) {
             self.stamped = Some((program, self.flushes));
@@ -4934,7 +4966,7 @@ impl Gles {
                 let y = if flip { draw.height as f32 - y - height } else { y };
                 let viewport = [(x * k).round() as i32, ((y + raise as f32) * k).round() as i32, (width * k).round() as i32, (height * k).round() as i32];
                 let shaded = timed(16);
-                let (uniforms, inputs, stride) = Self::shading_bytes(shading, depth_map);
+                let (uniforms, uniforms_hash, inputs, stride) = Self::shading_bytes(&mut self.vertex_words, shading, depth_map);
                 let attributes = match shading.fetched {
                     Some(fetched) if crate::fast_with(crate::speedup::ARRAYS) => {
                         let read = shading.unit.inputs_read();
@@ -4987,7 +5019,7 @@ impl Gles {
                     }
                 };
                 drop(shaded);
-                Submit::Shaded { viewport, cull, uniforms_hash: words_hash(&uniforms), uniforms, attributes, indices, count: kept as i32, range, resident_indices }
+                Submit::Shaded { viewport, cull, uniforms_hash, uniforms, attributes, indices, count: kept as i32, range, resident_indices }
             }
         };
         static CULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5008,7 +5040,7 @@ impl Gles {
             depth_mask: depth.is_some() && depth_write,
             stencil: stencil_test.then(|| (stencil_compare, r[REG_STENCIL_OP] & 0x777, writable)),
             bound,
-            uniforms_hash: words_hash(&words),
+            uniforms_hash: hash,
             uniforms: words,
             vertex_array: self.vertex_array,
             shaded_array: self.shaded_array,
@@ -5132,23 +5164,38 @@ impl Gles {
         result.ok_or_else(|| "the vertex program stays on the CPU".to_owned())
     }
 
-    fn shading_bytes(shading: &Shading, depth_map: DepthMap) -> (Vec<u32>, Vec<u8>, usize) {
+    fn shading_bytes(last: &mut Option<(Arc<[u32]>, u64)>, shading: &Shading, depth_map: DepthMap) -> (Arc<[u32]>, u64, Vec<u8>, usize) {
         let unit = shading.unit;
         let read = unit.inputs_read();
         let registers = || (0..INPUT_REGISTERS).filter(move |r| read & (1 << r) != 0);
         let count = registers().count();
-        let mut words = WORDS.take(452);
-        words.extend(unit.float_uniforms.as_flattened().iter().map(|value| value.to_bits()));
-        for [count, start, step, _] in unit.int_uniforms {
-            words.extend([count as u32, start as u32, step as i8 as u32, 0]);
+        // SAFETY: the floats' own bits
+        let floats: &[u32] = unsafe { std::slice::from_raw_parts(unit.float_uniforms.as_ptr().cast(), FLOAT_UNIFORMS * 4) };
+        let mut rest = [0; 28];
+        for (words, [count, start, step, _]) in rest.as_chunks_mut::<4>().0.iter_mut().zip(unit.int_uniforms) {
+            *words = [count as u32, start as u32, step as i8 as u32, 0];
         }
-        words.extend([unit.bool_uniforms as u32, unit.entry_point, count as u32, 0]);
-        words.extend([depth_map.scale.to_bits(), depth_map.offset.to_bits(), 0, 0]);
         let (x, y, width, height) = shading.viewport;
-        words.extend([x, y, width, height].map(f32::to_bits));
+        rest[16..].copy_from_slice(&[unit.bool_uniforms as u32, unit.entry_point, count as u32, 0, depth_map.scale.to_bits(), depth_map.offset.to_bits(), 0, 0, x.to_bits(), y.to_bits(), width.to_bits(), height.to_bits()]);
+        // most draws' uniforms are the last one's, kept rather than copied
+        // and hashed again
+        let (words, hash) = match last {
+            Some((words, hash)) if words[..floats.len()] == *floats && words[floats.len()..] == rest => (words.clone(), *hash),
+            _ => {
+                let mut all = [0; FLOAT_UNIFORMS * 4 + 28];
+                all[..floats.len()].copy_from_slice(floats);
+                all[floats.len()..].copy_from_slice(&rest);
+                let words = SHARED.copy(&all);
+                let hash = words_hash(&words);
+                if let Some((old, _)) = last.replace((words.clone(), hash)) {
+                    SHARED.give(old);
+                }
+                (words, hash)
+            }
+        };
         // the vertices the GPU fetches itself have no inputs to pack
         if shading.fetched.is_some() {
-            return (words, Vec::new(), count);
+            return (words, hash, Vec::new(), count);
         }
         let mut inputs = BYTES.take((shading.inputs.len() * count).max(1) * 16);
         for input in shading.inputs {
@@ -5161,7 +5208,7 @@ impl Gles {
         if inputs.is_empty() {
             inputs.resize(16, 0);
         }
-        (words, inputs, count)
+        (words, hash, inputs, count)
     }
 }
 
@@ -5218,7 +5265,7 @@ mod tests {
                     gl.clear(glow::COLOR_BUFFER_BIT);
                     let prepared = (step > 0).then(|| Arc::<[u8]>::from(index_bytes()));
                     let geometry = Submit::Shaded {
-                        viewport: [0, 0, 1, 1], cull: 0, uniforms: vec![0; 4], uniforms_hash: words_hash(&[0; 4]),
+                        viewport: [0, 0, 1, 1], cull: 0, uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]),
                         attributes: Attributes::Resident { arrays: vec![vertices.clone()], slots: vec![(0, Attribute::Array { offset: 0, ty: 3, count: 4, stride: 16 })], streamed: 0 },
                         indices: if prepared.is_none() { index_bytes() } else { Vec::new() },
                         count: 3, range: (0, 2), resident_indices: prepared,
@@ -5226,7 +5273,7 @@ mod tests {
                     let job = DrawJob {
                         occlusion: None, framebuffer, program, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
                         blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6],
-                        uniforms: vec![0; 4], uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None,
+                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None,
                     };
                     job.submit(GlRef(gl)).unwrap();
                     let current = local(|local| local.resident.buffers.get(&key).map(|(buffer, _, used)| (*buffer, *used == local.resident.draws)));
@@ -5548,7 +5595,7 @@ mod tests {
             let bytes: Vec<u8> = indices.iter().flat_map(|index| index.to_le_bytes()).collect();
             let low = *indices.iter().min().unwrap() as u32;
             let geometry = Submit::Shaded {
-                viewport: [0, 0, 400, 240], cull: 0, uniforms: vec![uniform; 8], uniforms_hash: words_hash(&[uniform; 8]),
+                viewport: [0, 0, 400, 240], cull: 0, uniforms: Arc::from([uniform; 8]), uniforms_hash: words_hash(&[uniform; 8]),
                 attributes: Attributes::Resident {
                     arrays: vec![positions, colors],
                     slots: vec![(0, Attribute::Array { offset: 0, ty: 3, count: 2, stride: 8 }), (1, Attribute::Array { offset: 0, ty: 1, count: 4, stride: 4 }), (0, Attribute::Constant([1.0; 4]))],
@@ -5563,7 +5610,7 @@ mod tests {
                 DrawJob {
                     occlusion: None, framebuffer: glow::NativeFramebuffer(name(1)), program: glow::NativeProgram(name(2)), depth_range: (0.0, 1.0), scissor: [0, 0, 400, 240], color_mask: 0xF,
                     blend: None, depth: Some(glow::LESS), depth_mask: true, stencil: None, bound: [(glow::NativeTexture(name(3)), None); 6],
-                    uniforms: vec![7; 4], uniforms_hash: words_hash(&[7; 4]), vertex_array: glow::NativeVertexArray(name(4)), shaded_array: glow::NativeVertexArray(name(5)),
+                    uniforms: Arc::from([7; 4]), uniforms_hash: words_hash(&[7; 4]), vertex_array: glow::NativeVertexArray(name(4)), shaded_array: glow::NativeVertexArray(name(5)),
                     geometry, targets: [None, None], sources: [None; 3], tables: None,
                 },
                 GlRef(std::ptr::null()),
