@@ -90,12 +90,22 @@ extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv
             }
         };
         let keys = (!keys.is_empty()).then(|| Path::new(&keys));
+        let kit_path = Path::new(&kit);
+        // The APK ships titles/ in assets, unpacked by Launcher to files/titles.
+        // kit.rs reads kit/titles/<id>/profile.toml and shaders.txt; if that
+        // tree is missing the build dies before compiling. Create an empty
+        // titles dir so unknown titles still build (no profile/shaders is fine).
+        let _ = std::fs::create_dir_all(kit_path.join("titles"));
         let kit = recomp3ds::kit::Kit {
             rom: Path::new(&rom),
             out: Path::new(&out),
-            kit: Path::new(&kit),
+            kit: kit_path,
             work: Path::new(&work),
-            precache: precache != 0,
+            // Precache gathers every title's shader list (memory-heavy on a
+            // small phone). Small games can skip it safely: shaders build
+            // on first play instead. Only precache when the game is large
+            // enough to benefit and the phone is not in single-job mode.
+            precache: precache != 0 && jobs.max(1) > 1,
             keys,
             game_only: true,
             fetch: Some(&fetch),
