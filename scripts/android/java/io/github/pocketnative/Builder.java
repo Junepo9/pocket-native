@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
+import android.os.Build;
 import android.os.IBinder;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
@@ -87,7 +88,16 @@ public final class Builder extends Service {
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true);
-        startForeground(SHOWN, shown.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        // API 29 (Android 10): ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC and
+        // the 3-arg startForeground(id, notif, type) only exist on API 29+
+        // for dataSync? Actually FOREGROUND_SERVICE_TYPE_DATA_SYNC was added
+        // in API 29, but the 3-arg overload needs API 29 as well. Guard it:
+        // on API < 29 use the 2-arg form. Our minSdk is 29 so this is belt-
+        // and-braces, but OEM Android 10 builds have been seen to throw
+        // RemoteServiceException/IllegalArgumentException on the type arg
+        // when the manifest type disagrees. The safe path is the 2-arg form
+        // everywhere -- the manifest foregroundServiceType still applies.
+        startForeground(SHOWN, shown.build());
         String keys = intent.getStringExtra("keys");
         int jobs = intent.getIntExtra("jobs", 1);
         precache = intent.getBooleanExtra("precache", true);
@@ -139,7 +149,7 @@ public final class Builder extends Service {
             String words = failed.length() == 0 ? "Open Pocket Native to play" : failed + "The build's log is pocket-native-build.log in Downloads.";
             shown.setOngoing(false).setProgress(0, 0, false).setSmallIcon(android.R.drawable.stat_sys_download_done)
                     .setContentTitle(title).setContentText(words).setStyle(new Notification.BigTextStyle().bigText(words));
-            stopForeground(STOP_FOREGROUND_DETACH);
+            stopForeground(true);
             manager.notify(SHOWN, shown.build());
             Bundle finished = said();
             finished.putInt("built", built);
@@ -297,6 +307,7 @@ public final class Builder extends Service {
                         file.write(buffer, 0, read);
                     }
                 }
+                // Android loads code only from files that can't be written
                 to.setReadOnly();
             }
             while (raw.read(buffer) > 0) {
