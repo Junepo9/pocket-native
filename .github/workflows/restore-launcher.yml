@@ -1,8 +1,10 @@
 name: restore-launcher
+
 on:
   push:
     branches: [master]
     paths: [".github/workflows/restore-launcher.yml"]
+
 jobs:
   restore:
     runs-on: ubuntu-latest
