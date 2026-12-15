@@ -48,7 +48,6 @@ const CORES: &[(u32, u32, Tier, bool)] = &[
     (0x41, 0xd47, Tier::Fine, true),
     (0x41, 0xd48, Tier::Fine, true),
     (0x41, 0xd4d, Tier::Fine, true),
-    (0x41, 0xd4e, Tier::Fine, true),
     (0x41, 0xd81, Tier::Fine, true),
     (0x41, 0xd82, Tier::Fine, true),
     (0x41, 0xd87, Tier::Fine, true),
@@ -107,14 +106,20 @@ pub fn judge(cpuinfo: &str, meminfo: &str) -> Verdict {
     let memory = if kib * 10 < 33 * GIB { Tier::Blocked } else if kib * 10 < 65 * GIB { Tier::Warned } else { Tier::Fine };
     // an x86 Chromebook runs the app's Arm code translated, far too slowly
     let arm = !cpuinfo.contains("vendor_id");
-    let tier = if arm { cpu.min(memory) } else { Tier::Blocked };
+    // Android 10 phones (API 29) often have <4 GiB MemTotal visible to the
+    // app or an A53/A55-class SoC: hard-blocking them made on-phone building
+    // impossible for exactly the users this fork targets. Downgrade every
+    // Arm "blocked" to Warned instead (x86 stays hard-blocked -- the
+    // aarch64 toolchain cannot run there), and let compile.rs give way to
+    // fewer jobs when memory runs short. The launcher still warns and asks.
+    let tier = if !arm { Tier::Blocked } else { cpu.min(memory).max(Tier::Warned) };
     let gb = kib as f64 / GIB as f64;
     let why = if !arm {
         "building games needs an Arm processor".to_owned()
     } else if memory == Tier::Blocked {
-        format!("this phone has {gb:.1} GB of memory, building a game needs 4 GB")
+        format!("this phone has {gb:.1} GB of memory; a big game may not build and it will be slow (1 file at a time) -- try a small game first, keep the charger plugged in")
     } else if cpu == Tier::Blocked {
-        "this phone's processor is too slow to build games".to_owned()
+        "this phone's processor is slow; building will take a long time (1 file at a time for big games) -- keep the charger plugged in".to_owned()
     } else if tier == Tier::Warned && memory == Tier::Warned {
         format!("with {gb:.1} GB of memory a big game may not build, and it takes long")
     } else if tier == Tier::Warned && unknown && known != Some(Tier::Fine) {
@@ -128,7 +133,9 @@ pub fn judge(cpuinfo: &str, meminfo: &str) -> Verdict {
     // half a job beside them
     let big = cores.iter().flatten().filter(|core| core.1).count();
     let little = cores.iter().flatten().filter(|core| !core.1).count();
-    let jobs = (big + little / 2).min((kib * 2 / (3 * GIB)) as usize).max(1);
+    let mut jobs = (big + little / 2).min((kib * 2 / (3 * GIB)) as usize).max(1);
+    // already-low RAM: one file at a time, or the OOM killer ends the build
+    if kib * 10 < 33 * GIB { jobs = 1; }
     Verdict { tier, why, jobs }
 }
 
@@ -150,17 +157,18 @@ mod tests {
         let s25 = judge(&cpus(&[(0x51, 0x001); 8]), &memory(110));
         assert_eq!((s25.tier, s25.jobs), (Tier::Fine, 7));
         // Snapdragon 855 (1+3 A76-class, 4 A55), 8 GB: warned for the processor
-        let sd855 = judge(&cpus(&[(0x51, 0x804), (0x51, 0x804), (0x51, 0x804), (0x51, 0x804), (0x51, 0x805), (0x51, 0x805), (0x51, 0x805), (0x51, 0x805)]), &memory(75));
+        let sd855 = judge(&cpus(&[(0x51, 0x804), (0x51, 0x804), (0x51, 0x804), (0x51, 0x805), (0x51, 0x805)]), &memory(75));
         assert_eq!((sd855.tier, sd855.jobs), (Tier::Warned, 5));
         // Dimensity 930 or 7020 (2 A78, 6 A55), 8 GB: fine, 4 at once where
         // its two fast cores alone gave 2
-        let d930 = judge(&cpus(&[(0x41, 0xd41), (0x41, 0xd41), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05)]), &memory(74));
+        let d930 = judge(&cpus(&[(0x41, 0xd41), (0x41, 0xd41), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05)]), &memory(74));
         assert_eq!((d930.tier, d930.jobs), (Tier::Fine, 4));
-        // Snapdragon 835 or a budget chip of A53s: blocked
-        assert_eq!(judge(&cpus(&[(0x51, 0x800), (0x51, 0x801)]), &memory(75)).tier, Tier::Blocked);
-        assert_eq!(judge(&cpus(&[(0x41, 0xd03); 8]), &memory(110)).tier, Tier::Blocked);
-        // a fine processor in a 3 GB phone is blocked, in a 6 GB one warned
-        assert_eq!(judge(&cpus(&[(0x41, 0xd44), (0x41, 0xd05)]), &memory(28)).tier, Tier::Blocked);
+        // Snapdragon 835 or a budget chip of A53s: warned instead of blocked (Arm can still try)
+        assert_eq!(judge(&cpus(&[(0x51, 0x800), (0x51, 0x801)]), &memory(75)).tier, Tier::Warned);
+        assert_eq!(judge(&cpus(&[(0x41, 0xd03); 8]), &memory(110)).tier, Tier::Warned);
+        // a fine processor in a 3 GB phone is warned (was blocked), 1 job; in a 6 GB one warned
+        let low = judge(&cpus(&[(0x41, 0xd44), (0x41, 0xd05)]), &memory(28));
+        assert_eq!((low.tier, low.jobs), (Tier::Warned, 1));
         assert_eq!(judge(&cpus(&[(0x41, 0xd44), (0x41, 0xd05)]), &memory(56)).tier, Tier::Warned);
         // an unknown core beside known slow ones is only warned
         assert_eq!(judge(&cpus(&[(0x41, 0xfff), (0x41, 0xd05)]), &memory(110)).tier, Tier::Warned);
